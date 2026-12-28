@@ -1,4 +1,5 @@
-// Shows the RouterPlus Pass allowance in `omp usage` and `/usage`.
+// Adds RouterPlus to `/login` and shows the Pass allowance in `omp usage` and
+// `/usage`. With both, omp can leave RouterPlus before the allowance runs out.
 //
 // RouterPlus has no endpoint for the allowance itself, so this prices the
 // token totals of GET /v1/activity at the pass rates.
@@ -12,6 +13,7 @@ import { promisify } from "node:util";
 const PROVIDER = "routerplus";
 const MODEL = "deepseek/deepseek-v4.1-flash-1214";
 const DEFAULT_ORIGIN = "https://api.routerplus.com";
+const CONSOLE_KEYS_URL = "https://app.routerplus.com/console/keys";
 const KEYCHAIN_SERVICE = "routerplus-management-key";
 const CONFIG_PATH = join(homedir(), ".omp", "agent", "routerplus-usage.json");
 const DAY_MS = 86_400_000;
@@ -37,19 +39,41 @@ export interface Config {
 interface UsageParams {
 	baseUrl?: string;
 	signal?: AbortSignal;
+	credential?: { refreshToken?: string; email?: string };
 }
 
 interface UsageContext {
 	fetch(url: string, init?: RequestInit): Promise<Response>;
 }
 
+interface LoginCallbacks {
+	onAuth(info: { url: string; instructions?: string }): void;
+	onPrompt(prompt: {
+		message: string;
+		placeholder?: string;
+		allowEmpty?: boolean;
+		secret?: boolean;
+	}): Promise<string>;
+	signal?: AbortSignal;
+	fetch?: UsageContext["fetch"];
+}
+
+interface Credentials {
+	access: string;
+	refresh: string;
+	expires: number;
+	email: string;
+}
+
 interface ProviderHost {
 	registerProvider(
 		name: string,
 		config: {
+			oauth: { name: string; login(callbacks: LoginCallbacks): Promise<Credentials> };
 			usage: {
 				id: string;
 				cacheVersion: number;
+				validatesCredentials: boolean;
 				fetchUsage(params: UsageParams, ctx: UsageContext): Promise<unknown>;
 			};
 		},
@@ -102,6 +126,20 @@ export function apiOrigin(baseUrl: string | undefined): string {
 	return url.protocol === "https:" && url.hostname.endsWith(".routerplus.com") ? url.origin : DEFAULT_ORIGIN;
 }
 
+async function getJson(
+	fetchImpl: UsageContext["fetch"],
+	url: string,
+	key: string,
+	signal?: AbortSignal,
+): Promise<unknown> {
+	const response = await fetchImpl(url, {
+		headers: { Authorization: `Bearer ${key}` },
+		signal: signal ?? AbortSignal.timeout(10_000),
+	});
+	if (!response.ok) throw new Error(`RouterPlus ${new URL(url).pathname}: HTTP ${response.status}`);
+	return response.json();
+}
+
 function tokens(row: unknown, name: string): number {
 	const value = field(row, name);
 	if (typeof value !== "number") throw new Error(`RouterPlus /v1/activity: no ${name}`);
@@ -127,7 +165,7 @@ function limit(id: string, label: string, used: number, max: number, start: numb
 	return {
 		id: `${PROVIDER}:${id}`,
 		label,
-		scope: { provider: PROVIDER },
+		scope: { provider: PROVIDER, windowId: id, shared: true },
 		window: { id, label, durationMs: end - start, resetsAt: end },
 		amount: {
 			unit: "usd",
@@ -137,8 +175,7 @@ function limit(id: string, label: string, used: number, max: number, start: numb
 			usedFraction,
 			remainingFraction: Math.max(0, 1 - usedFraction),
 		},
-		// Computed, not reported by RouterPlus: never claim "exhausted".
-		status: usedFraction >= 0.8 ? "warning" : "ok",
+		status: usedFraction >= 1 ? "exhausted" : usedFraction >= 0.8 ? "warning" : "ok",
 	};
 }
 
@@ -161,43 +198,106 @@ export async function fetchReport(
 		from: new Date(start).toISOString().slice(0, 10),
 		to: new Date(now).toISOString().slice(0, 10),
 	});
-	const response = await ctx.fetch(`${apiOrigin(params.baseUrl)}/v1/activity?${query}`, {
-		headers: { Authorization: `Bearer ${key}` },
-		signal: params.signal ?? AbortSignal.timeout(10_000),
-	});
-	if (!response.ok) throw new Error(`RouterPlus /v1/activity: HTTP ${response.status}`);
-	const rows = field(await response.json(), "data");
+	const url = `${apiOrigin(params.baseUrl)}/v1/activity?${query}`;
+	const rows = field(await getJson(ctx.fetch, url, key, params.signal), "data");
 	if (!Array.isArray(rows)) throw new Error("RouterPlus /v1/activity: no data");
 	const used = spent(rows);
 
 	// What an upgrade carried over does not renew.
 	const allowance = month === 0 ? (allowanceUsd ?? planUsd) : planUsd;
-	const limits = [limit("monthly", `${name} (monthly)`, used, allowance, start, end)];
+	const limits = [limit("monthly", "Monthly", used, allowance, start, end)];
 	const firstDayEnd = purchasedAt + DAY_MS;
 	// How the cap treats a carried-over allowance is not documented.
 	if (now < firstDayEnd && allowanceUsd === undefined) {
-		limits.push(limit("first-24h", `${name} (first 24h)`, used, planUsd * FIRST_DAY_SHARE, start, firstDayEnd));
+		limits.push(limit("first-24h", "First 24 hours", used, planUsd * FIRST_DAY_SHARE, start, firstDayEnd));
 	}
-	return { provider: PROVIDER, fetchedAt: now, limits };
+	const email = params.credential?.email;
+	return {
+		provider: PROVIDER,
+		fetchedAt: now,
+		limits,
+		metadata: { subscriptionPlan: name, ...(email ? { email } : {}) },
+	};
 }
 
-async function managementKey(): Promise<string> {
+/** `stored` is the secret saved by /login; the environment wins over it, the Keychain comes last. */
+async function managementKey(stored?: string): Promise<string> {
 	const key = process.env.ROUTERPLUS_MANAGEMENT_KEY?.trim();
 	if (key) return key;
+	if (stored?.startsWith("tm_mk_")) return stored;
 	if (process.platform !== "darwin") throw new Error("ROUTERPLUS_MANAGEMENT_KEY is not set");
 	const { stdout } = await run("security", ["find-generic-password", "-s", KEYCHAIN_SERVICE, "-w"]);
 	return stdout.trim();
 }
 
+async function ownsKey(fetchImpl: UsageContext["fetch"], management: string, apiKey: string, signal?: AbortSignal) {
+	let cursor: unknown;
+	do {
+		const next = typeof cursor === "string" ? `&cursor=${encodeURIComponent(cursor)}` : "";
+		const page = await getJson(fetchImpl, `${DEFAULT_ORIGIN}/v1/keys?limit=500${next}`, management, signal);
+		const rows = field(page, "data");
+		if (!Array.isArray(rows)) throw new Error("RouterPlus /v1/keys: no data");
+		for (const row of rows) {
+			const prefix = field(row, "key_prefix");
+			if (typeof prefix === "string" && prefix && apiKey.startsWith(prefix)) return true;
+		}
+		cursor = field(page, "next_cursor");
+	} while (typeof cursor === "string" && cursor);
+	return false;
+}
+
+export async function login(callbacks: LoginCallbacks): Promise<Credentials> {
+	callbacks.onAuth({
+		url: CONSOLE_KEYS_URL,
+		instructions: "Copy an API key here. Create a management key with only the read scope under Security.",
+	});
+	const apiKey = (
+		await callbacks.onPrompt({ message: "RouterPlus API key", placeholder: "tm_vk_...", secret: true })
+	).trim();
+	const entered = (
+		await callbacks.onPrompt({
+			message: "Management key (empty: use ROUTERPLUS_MANAGEMENT_KEY or the Keychain)",
+			placeholder: "tm_mk_...",
+			allowEmpty: true,
+			secret: true,
+		})
+	).trim();
+	if (!apiKey.startsWith("tm_vk_")) throw new Error("The API key must start with tm_vk_");
+	const management = entered || (await managementKey());
+	if (!management.startsWith("tm_mk_")) throw new Error("The management key must start with tm_mk_");
+
+	const fetchImpl = callbacks.fetch ?? fetch;
+	if (!(await ownsKey(fetchImpl, management, apiKey, callbacks.signal))) {
+		throw new Error("The API key does not belong to the management key's organization");
+	}
+	const members = field(
+		await getJson(fetchImpl, `${DEFAULT_ORIGIN}/v1/members?limit=200`, management, callbacks.signal),
+		"data",
+	);
+	const owner = Array.isArray(members)
+		? members.find(row => field(row, "role") === "owner" && field(row, "status") === "active")
+		: undefined;
+	// The email identifies the account: a second login replaces the first one.
+	const email = field(owner, "email");
+	if (typeof email !== "string" || !email) throw new Error("RouterPlus /v1/members: no active owner");
+
+	// RouterPlus keys do not expire. `refresh` holds the management key because it
+	// is the second secret that omp passes back to fetchUsage.
+	return { access: apiKey, refresh: management, expires: Date.UTC(9999, 0, 1), email };
+}
+
 export default function routerplusUsage(pi: ProviderHost) {
 	pi.registerProvider(PROVIDER, {
+		oauth: { name: "RouterPlus", login },
 		usage: {
 			id: PROVIDER,
-			cacheVersion: 3,
+			cacheVersion: 4,
+			// /v1/activity checks the management key, not the API key that serves requests.
+			validatesCredentials: false,
 			async fetchUsage(params, ctx) {
 				const now = Date.now();
 				const config = parseConfig(JSON.parse(await readFile(CONFIG_PATH, "utf8")), now);
-				return fetchReport(config, await managementKey(), now, params, ctx);
+				return fetchReport(config, await managementKey(params.credential?.refreshToken), now, params, ctx);
 			},
 		},
 	});

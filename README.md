@@ -1,34 +1,52 @@
 # omp-routerplus-usage
 
-An [omp](https://omp.sh) plugin that shows your [RouterPlus Pass](https://app.routerplus.com/pass) allowance in `omp usage`.
+An [omp](https://omp.sh) plugin for the [RouterPlus Pass](https://app.routerplus.com/pass). It makes RouterPlus work like the built-in Claude and Codex accounts:
+
+- **Login:** RouterPlus appears in `/login`, and omp stores the key.
+- **Usage:** `omp usage` and `/usage` show the account, the plan and the allowance.
+- **Automatic fallback:** omp moves to another model before the allowance runs out, and returns after it renews.
 
 ```text
 routerplus — 1 account
-    ● Pass Max (monthly)    $0.14 / $1500.00 · 0.0% used · resets in 30d23h
-    ● Pass Max (first 24h)  $0.14 / $300.00  · 0.0% used · resets in 23h36m
+  you@example.com · plan: Pass Max
+    ● Monthly         $0.14 / $1500.00 · 0.0% used · resets in 30d23h
+    ● First 24 hours  $0.14 / $300.00  · 0.0% used · resets in 23h36m
 ```
 
 RouterPlus has no API for the allowance itself. The plugin reads your token totals from `GET /v1/activity` and prices them at the pass rates ($0.30 input, $0.006 cached input, $1.20 output per million tokens). The result is an estimate; the exact figure is in the RouterPlus console under Billing. Not affiliated with RouterPlus.
 
 ## Setup
 
-You need omp with a provider named `routerplus` in `~/.omp/agent/models.yml`.
+1. Add the provider to `~/.omp/agent/models.yml`:
 
-1. Install the plugin:
+   ```yaml
+   providers:
+     routerplus:
+       baseUrl: https://api.routerplus.com/v1
+       api: openai-completions
+       auth: oauth # the key comes from /login
+       models:
+         - id: "deepseek/deepseek-v4.1-flash-1214"
+           name: "DeepSeek V4.1 Flash 1214 (RouterPlus)"
+           contextWindow: 1000000
+           maxTokens: 131072
+           reasoning: true
+           input: ["text", "image"]
+           cost: {input: 0, output: 0, cacheRead: 0, cacheWrite: 0}
+   ```
+
+   Do not set `apiKey` here. It overrides the login and turns off automatic fallback.
+
+2. Install the plugin:
 
    ```bash
    omp plugin install github:hanh9898/omp-routerplus-usage
    ```
 
-2. Create a **management key** (`tm_mk_...`) with only the `read` scope at [Console → Security](https://app.routerplus.com/console/security#management-keys). A normal API key (`tm_vk_...`) does not work.
+3. Create two keys in the RouterPlus console, in the same organization:
 
-3. Store the key. On macOS, in the Keychain (the command asks for the key):
-
-   ```bash
-   security add-generic-password -U -a "$USER" -s routerplus-management-key -w
-   ```
-
-   On other systems, set `ROUTERPLUS_MANAGEMENT_KEY` in the environment. The variable also takes precedence on macOS.
+   - an **API key** (`tm_vk_...`) at [Console → API keys](https://app.routerplus.com/console/keys), for the model requests;
+   - a **management key** (`tm_mk_...`) with only the `read` scope at [Console → Security](https://app.routerplus.com/console/security#management-keys), for the usage.
 
 4. Create `~/.omp/agent/routerplus-usage.json`:
 
@@ -45,9 +63,36 @@ You need omp with a provider named `routerplus` in `~/.omp/agent/models.yml`.
    | `purchasedAt` | when you bought the pass, with a UTC offset; the period renews monthly at this time |
    | `allowanceUsd` | optional: the first month's total after an upgrade that carried over unused allowance |
 
-5. Start a new omp session, or run `omp usage --provider routerplus`.
+5. Start a new omp session, run `/login`, choose **RouterPlus** and enter both keys. Then check with `omp usage --provider routerplus`.
+
+   `omp login routerplus` works too, but it **shows the keys on the screen** as you type them. `/login` hides them.
 
 After you upgrade or change plan, update `plan` and `purchasedAt`.
+
+### Management key outside the login
+
+You can leave the management key empty at login. The plugin then reads `ROUTERPLUS_MANAGEMENT_KEY` or, on macOS, this Keychain entry (the command asks for the key):
+
+```bash
+security add-generic-password -U -a "$USER" -s routerplus-management-key -w
+```
+
+The login saves a copy of that key. If `ROUTERPLUS_MANAGEMENT_KEY` is set, usage always uses it instead of the saved copy.
+
+## Automatic fallback
+
+omp checks the usage before a request and picks the next model in the chain when RouterPlus is nearly used up. This needs three settings in `~/.omp/agent/config.yml`:
+
+```yaml
+retry:
+  usageAwareFallback: true
+  usageReservePct: 3 # leave RouterPlus when 3% is left
+  fallbackChains:
+    routerplus/deepseek/deepseek-v4.1-flash-1214:
+      - anthropic/claude-sonnet-5-6 # any model you can use
+```
+
+The decision uses the estimate described below, so keep a reserve above 0.
 
 ## Troubleshooting
 
@@ -59,8 +104,12 @@ grep -h "usage fetch failed" ~/.omp/logs/*.log | tail -3
 
 omp waits about 10 seconds after a failure before it tries again.
 
-## Limits of the estimate
+If `omp usage` works but omp never falls back, check that the `routerplus` block in `models.yml` has no `apiKey`.
 
+## Limits
+
+- Only one RouterPlus account is supported.
+- The login works only with `api.routerplus.com`. For another region, set `apiKey` in `models.yml` and keep the management key in the environment or the Keychain; usage may still work, automatic fallback does not.
 - `/v1/activity` counts whole UTC days. The first day of a period includes requests made earlier that day.
 - It counts all `deepseek/deepseek-v4.1-flash-1214` requests of the organization, including any paid with prepaid credit.
 - RouterPlus serves `/v1/activity` only in some regions. Elsewhere it answers 401 or 404 and the plugin shows no usage.
