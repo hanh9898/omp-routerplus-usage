@@ -49,6 +49,16 @@ You need omp with a provider named `routerplus` in `~/.omp/agent/models.yml`.
 
 After you upgrade or change plan, update `plan` and `purchasedAt`.
 
+## Troubleshooting
+
+If the config, the key or the request fails, omp shows no `routerplus` usage, or says `No credentials stored for provider "routerplus"`. The reason is in the log:
+
+```bash
+grep -h "usage fetch failed" ~/.omp/logs/*.log | tail -3
+```
+
+omp waits about 10 seconds after a failure before it tries again.
+
 ## Limits of the estimate
 
 - `/v1/activity` counts whole UTC days. The first day of a period includes requests made earlier that day.
