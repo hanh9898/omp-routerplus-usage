@@ -1,0 +1,19 @@
+{
+	"name": "omp-routerplus-usage",
+	"version": "0.1.0",
+	"description": "Shows the RouterPlus Pass allowance in omp usage",
+	"type": "module",
+	"license": "MIT",
+	"repository": {
+		"type": "git",
+		"url": "git+https://github.com/hanh9898/omp-routerplus-usage.git"
+	},
+	"keywords": ["omp", "omp-plugin", "oh-my-pi", "routerplus", "usage"],
+	"files": ["index.ts"],
+	"scripts": {
+		"test": "bun test"
+	},
+	"omp": {
+		"extensions": ["./index.ts"]
+	}
+}
