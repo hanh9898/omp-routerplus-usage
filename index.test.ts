@@ -1,10 +1,21 @@
-import { describe, expect, it } from "bun:test";
-import { apiOrigin, type Config, fetchReport, login, parseConfig, renewal } from "./index";
+import { afterAll, describe, expect, it } from "bun:test";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import routerplusUsage, {
+	apiOrigin,
+	type Config,
+	fetchReport,
+	login,
+	parseConfig,
+	renewal,
+	suggestPlan,
+} from "./index";
 
 const at = (iso: string) => Date.parse(iso);
 const iso = (ms: number) => new Date(ms).toISOString();
 
-const max: Config = { name: "Pass Max", planUsd: 1500, purchasedAt: at("2026-12-28T14:30:00Z") };
+const max: Config = { plan: "max", name: "Pass Max", planUsd: 1500, purchasedAt: at("2026-12-28T14:30:00Z") };
 const row = { input_tokens: 3_000_000, cached_input_tokens: 1_000_000, output_tokens: 1_000_000 };
 
 async function report(
@@ -90,49 +101,212 @@ describe("fetchReport", () => {
 		expect(report(max, "2027-01-10T00:00:00Z", {})).rejects.toThrow("no data");
 		expect(report(max, "2027-01-10T00:00:00Z", {}, 401)).rejects.toThrow("HTTP 401");
 	});
+
+	it("notes that the figure is an estimate and names days still being counted", async () => {
+		const estimate = "Estimated from token usage; RouterPlus shows the exact figure under Billing";
+		expect((await report(max, "2027-01-10T00:00:00Z")).notes).toEqual([estimate]);
+		const partial = await report(max, "2027-01-10T00:00:00Z", {
+			data: [row],
+			incomplete_days: ["2027-01-09", "2027-01-10"],
+		});
+		expect(partial.notes).toEqual([
+			estimate,
+			"RouterPlus is still counting 2027-01-09, 2027-01-10; the real usage may be higher",
+		]);
+		expect((await report(max, "2027-01-10T00:00:00Z", { data: [row], incomplete_days: [] })).notes).toEqual([
+			estimate,
+		]);
+	});
 });
 
 describe("login", () => {
 	const API_KEY = "tm_vk_mine_secret";
 	const MANAGEMENT_KEY = "tm_mk_test";
+	const CREATED_AT = "2026-12-28T14:46:02.658Z";
+	const dirs: string[] = [];
 
-	function signIn(apiKey: string, management: string, keysStatus = 200) {
-		const answers = [apiKey, management];
-		return login({
-			onAuth() {},
-			onPrompt: async () => answers.shift() ?? "",
-			fetch: async (url, init) => {
-				expect(new Headers(init?.headers).get("Authorization")).toBe(`Bearer ${MANAGEMENT_KEY}`);
-				const { pathname, searchParams } = new URL(url);
-				if (pathname === "/v1/members") {
-					return Response.json({
-						data: [
-							{ email: "member@example.com", role: "member", status: "active" },
-							{ email: "former@example.com", role: "owner", status: "removed" },
-							{ email: "you@example.com", role: "owner", status: "active" },
-						],
-					});
-				}
-				const page =
-					searchParams.get("cursor") === "p&2"
-						? { data: [{ key_prefix: "tm_vk_mine" }], next_cursor: null }
-						: { data: [{ key_prefix: "tm_vk_other" }, { key_prefix: null }], next_cursor: "p&2" };
-				return Response.json(page, { status: keysStatus });
+	afterAll(() => Promise.all(dirs.map(dir => rm(dir, { recursive: true, force: true }))));
+
+	async function tempConfig() {
+		const dir = await mkdtemp(join(tmpdir(), "routerplus-test-"));
+		dirs.push(dir);
+		return join(dir, "routerplus-usage.json");
+	}
+
+	interface SignInOptions {
+		configPath: string;
+		answers?: string[];
+		keysStatus?: number;
+		chatStatus?: number;
+		remaining?: string | null;
+		onPrompt?: (prompt: { message: string; placeholder?: string; allowEmpty?: boolean }) => void;
+	}
+
+	function signIn(apiKey: string, management: string, options: SignInOptions) {
+		const answers = [apiKey, management, ...(options.answers ?? [])];
+		return login(
+			{
+				onAuth() {},
+				onPrompt: async prompt => {
+					options.onPrompt?.(prompt);
+					return answers.shift() ?? "";
+				},
+				fetch: async (url, init) => {
+					const { pathname, searchParams } = new URL(url);
+					if (pathname === "/v1/chat/completions") {
+						expect(new Headers(init?.headers).get("Authorization")).toBe(`Bearer ${API_KEY}`);
+						const headers = new Headers();
+						if (options.remaining !== null) headers.set("x-tm-remaining-tpm", options.remaining ?? "29670659");
+						return Response.json({}, { status: options.chatStatus ?? 200, headers });
+					}
+					expect(new Headers(init?.headers).get("Authorization")).toBe(`Bearer ${MANAGEMENT_KEY}`);
+					if (pathname === "/v1/members") {
+						return Response.json({
+							data: [
+								{ email: "member@example.com", role: "member", status: "active" },
+								{ email: "former@example.com", role: "owner", status: "removed" },
+								{ email: "you@example.com", role: "owner", status: "active" },
+							],
+						});
+					}
+					const page =
+						searchParams.get("cursor") === "p&2"
+							? { data: [{ key_prefix: "tm_vk_mine", created_at: CREATED_AT }], next_cursor: null }
+							: { data: [{ key_prefix: "tm_vk_other" }, { key_prefix: null }], next_cursor: "p&2" };
+					return Response.json(page, { status: options.keysStatus ?? 200 });
+				},
 			},
-		});
+			options.configPath,
+		);
 	}
 
 	it("finds the key on a later page and returns both keys and the owner's email", async () => {
-		const credentials = await signIn(` ${API_KEY}\n`, ` ${MANAGEMENT_KEY} `);
+		const configPath = await tempConfig();
+		const credentials = await signIn(` ${API_KEY}\n`, ` ${MANAGEMENT_KEY} `, { configPath, answers: ["", ""] });
 		expect(credentials).toMatchObject({ access: API_KEY, refresh: MANAGEMENT_KEY, email: "you@example.com" });
 		expect(credentials.expires).toBeGreaterThan(Date.now());
 	});
 
 	it("rejects swapped keys, keys of another organization and a refused management key", async () => {
-		await expect(signIn(MANAGEMENT_KEY, MANAGEMENT_KEY)).rejects.toThrow("must start with tm_vk_");
-		await expect(signIn(API_KEY, API_KEY)).rejects.toThrow("must start with tm_mk_");
-		await expect(signIn("tm_vk_stranger", MANAGEMENT_KEY)).rejects.toThrow("does not belong");
-		await expect(signIn(API_KEY, MANAGEMENT_KEY, 401)).rejects.toThrow("RouterPlus /v1/keys: HTTP 401");
+		const configPath = await tempConfig();
+		await expect(signIn(MANAGEMENT_KEY, MANAGEMENT_KEY, { configPath })).rejects.toThrow("must start with tm_vk_");
+		await expect(signIn(API_KEY, API_KEY, { configPath })).rejects.toThrow("must start with tm_mk_");
+		await expect(signIn("tm_vk_stranger", MANAGEMENT_KEY, { configPath })).rejects.toThrow("does not belong");
+		await expect(signIn(API_KEY, MANAGEMENT_KEY, { configPath, keysStatus: 401 })).rejects.toThrow(
+			"RouterPlus /v1/keys: HTTP 401",
+		);
+	});
+
+	it("writes the suggested plan and the key's creation time on the first login", async () => {
+		const configPath = await tempConfig();
+		await signIn(API_KEY, MANAGEMENT_KEY, { configPath, answers: ["", ""] });
+		expect(JSON.parse(await readFile(configPath, "utf8"))).toEqual({ plan: "max", purchasedAt: CREATED_AT });
+	});
+
+	it("keeps the purchase time and the carried-over allowance on the same plan", async () => {
+		const configPath = await tempConfig();
+		const purchasedAt = "2026-12-20T00:00:00.000Z";
+		await writeFile(configPath, JSON.stringify({ plan: "max", purchasedAt, allowanceUsd: 1600 }));
+		await signIn(API_KEY, MANAGEMENT_KEY, { configPath, answers: ["", ""] });
+		expect(JSON.parse(await readFile(configPath, "utf8"))).toEqual({ plan: "max", purchasedAt, allowanceUsd: 1600 });
+	});
+
+	it("asks for a new start and the allowance when upgrading", async () => {
+		const configPath = await tempConfig();
+		await writeFile(configPath, JSON.stringify({ plan: "plus", purchasedAt: "2026-12-20T00:00:00.000Z" }));
+		const prompts: { message: string; allowEmpty?: boolean }[] = [];
+		await signIn(API_KEY, MANAGEMENT_KEY, {
+			configPath,
+			answers: ["", "2026-12-27 10:00", "1700"],
+			onPrompt: prompt => prompts.push(prompt),
+		});
+		const start = prompts.find(prompt => prompt.message.startsWith("Start of the pass"));
+		expect(start?.message).not.toContain("(empty:");
+		expect(start?.allowEmpty).toBe(false);
+		expect(JSON.parse(await readFile(configPath, "utf8"))).toEqual({
+			plan: "max",
+			purchasedAt: new Date(Date.parse("2026-12-27T10:00")).toISOString(),
+			allowanceUsd: 1700,
+		});
+	});
+
+	it("asks again after a bad plan and gives up after three tries", async () => {
+		const configPath = await tempConfig();
+		await signIn(API_KEY, MANAGEMENT_KEY, { configPath, answers: ["gold", "max", ""] });
+		expect(JSON.parse(await readFile(configPath, "utf8")).plan).toBe("max");
+
+		const rejected = await tempConfig();
+		await expect(
+			signIn(API_KEY, MANAGEMENT_KEY, { configPath: rejected, answers: ["gold", "gold", "gold"] }),
+		).rejects.toThrow("The plan must be pass, plus or max");
+		await expect(readFile(rejected, "utf8")).rejects.toThrow();
+	});
+
+	it("fails on a refused API key and asks the plan without a suggestion on other errors", async () => {
+		const configPath = await tempConfig();
+		await expect(
+			signIn(API_KEY, MANAGEMENT_KEY, { configPath, chatStatus: 401, answers: ["max", ""] }),
+		).rejects.toThrow("The API key was refused");
+
+		const prompts: { message: string; allowEmpty?: boolean }[] = [];
+		await signIn(API_KEY, MANAGEMENT_KEY, {
+			configPath,
+			chatStatus: 429,
+			answers: ["max", ""],
+			onPrompt: prompt => prompts.push(prompt),
+		});
+		const plan = prompts.find(prompt => prompt.message.startsWith("Plan:"));
+		expect(plan?.message).toBe("Plan: pass, plus or max");
+		expect(plan?.allowEmpty).toBe(false);
+	});
+});
+
+describe("suggestPlan", () => {
+	it("picks the smallest plan that covers the remaining tokens per minute", () => {
+		expect(suggestPlan(undefined, 29_670_659)).toBe("max");
+		expect(suggestPlan("max", 5_000_000)).toBe("max");
+		expect(suggestPlan(undefined, 5_000_000)).toBe("pass");
+		expect(suggestPlan(undefined, undefined)).toBeUndefined();
+	});
+});
+
+describe("routerplusUsage", () => {
+	async function register(modelsYml?: string) {
+		const dir = await mkdtemp(join(tmpdir(), "routerplus-agent-"));
+		if (modelsYml !== undefined) await writeFile(join(dir, "models.yml"), modelsYml);
+		let config: Record<string, unknown> | undefined;
+		await routerplusUsage({
+			pi: { getAgentDir: () => dir },
+			registerProvider(_name, value) {
+				config = value as unknown as Record<string, unknown>;
+			},
+		});
+		await rm(dir, { recursive: true, force: true });
+		return config!;
+	}
+
+	it("registers the model when models.yml has no routerplus block", async () => {
+		const config = await register();
+		expect(config.models).toHaveLength(1);
+		expect(config.baseUrl).toBe("https://api.routerplus.com/v1");
+		expect(config.api).toBe("openai-completions");
+	});
+
+	it("leaves a routerplus block in models.yml alone", async () => {
+		const config = await register("providers:\n  routerplus:\n    baseUrl: https://api.routerplus.com/v1\n");
+		expect(config.models).toBeUndefined();
+		expect(config.baseUrl).toBeUndefined();
+		expect(config.api).toBeUndefined();
+	});
+
+	it("registers the model when models.yml has only other providers", async () => {
+		const config = await register("providers:\n  other:\n    baseUrl: https://example.test/v1\n");
+		expect(config.models).toHaveLength(1);
+	});
+
+	it("leaves models.yml alone when it cannot be parsed", async () => {
+		const config = await register("providers: [\n");
+		expect(config.models).toBeUndefined();
 	});
 });
 

@@ -17,57 +17,54 @@ RouterPlus has no API for the allowance itself. The plugin reads your token tota
 
 ## Setup
 
-1. Add the provider to `~/.omp/agent/models.yml`:
-
-   ```yaml
-   providers:
-     routerplus:
-       baseUrl: https://api.routerplus.com/v1
-       api: openai-completions
-       auth: oauth # the key comes from /login
-       models:
-         - id: "deepseek/deepseek-v4.1-flash-1214"
-           name: "DeepSeek V4.1 Flash 1214 (RouterPlus)"
-           contextWindow: 1000000
-           maxTokens: 131072
-           reasoning: true
-           input: ["text", "image"]
-           cost: {input: 0, output: 0, cacheRead: 0, cacheWrite: 0}
-   ```
-
-   Do not set `apiKey` here. It overrides the login and turns off automatic fallback.
-
-2. Install the plugin:
+1. Install the plugin:
 
    ```bash
    omp plugin install github:hanh9898/omp-routerplus-usage
    ```
 
-3. Create two keys in the RouterPlus console, in the same organization:
+2. Create two keys in the RouterPlus console, in the same organization:
 
    - an **API key** (`tm_vk_...`) at [Console → API keys](https://app.routerplus.com/console/keys), for the model requests;
    - a **management key** (`tm_mk_...`) with only the `read` scope at [Console → Security](https://app.routerplus.com/console/security#management-keys), for the usage.
 
-4. Create `~/.omp/agent/routerplus-usage.json`:
-
-   ```json
-   {
-     "plan": "max",
-     "purchasedAt": "2026-12-28T21:30:00+07:00"
-   }
-   ```
-
-   | Field | Value |
-   | --- | --- |
-   | `plan` | `pass` ($125), `plus` ($260) or `max` ($1,500) |
-   | `purchasedAt` | when you bought the pass, with a UTC offset; the period renews monthly at this time |
-   | `allowanceUsd` | optional: the first month's total after an upgrade that carried over unused allowance |
-
-5. Start a new omp session, run `/login`, choose **RouterPlus** and enter both keys. Then check with `omp usage --provider routerplus`.
+3. Start a new omp session, run `/login`, choose **RouterPlus** and enter both keys. The login asks for your plan and when it started, then writes `~/.omp/agent/routerplus-usage.json`. Check with `omp usage --provider routerplus`.
 
    `omp login routerplus` works too, but it **shows the keys on the screen** as you type them. `/login` hides them.
 
-After you upgrade or change plan, update `plan` and `purchasedAt`.
+The plugin registers the RouterPlus model itself, so no `models.yml` entry is needed. Run `/login` again after you change plan.
+
+### Customizing
+
+The login writes `~/.omp/agent/routerplus-usage.json`:
+
+| Field | Value |
+| --- | --- |
+| `plan` | `pass` ($125), `plus` ($260) or `max` ($1,500) |
+| `purchasedAt` | when the pass started, with a UTC offset; the period renews monthly at this time |
+| `allowanceUsd` | optional: the first month's total after an upgrade that carried over unused allowance |
+
+Edit it by hand or run `/login` again. The login suggests a plan from the remaining tokens per minute and defaults the start to the API key's creation time; check the real dates under Billing.
+
+To set the provider yourself, add a `routerplus` block to `~/.omp/agent/models.yml`:
+
+```yaml
+providers:
+  routerplus:
+    baseUrl: https://api.routerplus.com/v1
+    api: openai-completions
+    auth: oauth # the key comes from /login
+    models:
+      - id: "deepseek/deepseek-v4.1-flash-1214"
+        name: "DeepSeek V4.1 Flash 1214 (RouterPlus)"
+        contextWindow: 1000000
+        maxTokens: 131072
+        reasoning: true
+        input: ["text", "image"]
+        cost: {input: 0, output: 0, cacheRead: 0, cacheWrite: 0}
+```
+
+A `routerplus` block in `models.yml` replaces the model the plugin registers. Do not set `apiKey` there: it overrides the login and turns off automatic fallback.
 
 ### Management key outside the login
 

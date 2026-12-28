@@ -1,6 +1,6 @@
 {
 	"name": "omp-routerplus-usage",
-	"version": "0.2.0",
+	"version": "0.3.0",
 	"description": "RouterPlus Pass login, usage and automatic fallback for omp",
 	"type": "module",
 	"license": "MIT",
